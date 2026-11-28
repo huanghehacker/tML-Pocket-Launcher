@@ -1,0 +1,152 @@
+name: Build & Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version / tag (e.g. 0.1.0)"
+        required: true
+        type: string
+      tml_version:
+        description: "tModLoader build-reference version"
+        required: false
+        default: "2026.09.3.1"
+        type: string
+      prerelease:
+        description: "Mark the GitHub Release as prerelease"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Init submodules (belt & suspenders)
+        shell: pwsh
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-37 build-tools;35.0.0 cmake;3.22.1"
+
+      # 若 Gradle 指定了 NDK，这里安装稳定版 NDK 27（Android 常用且 sdkmanager 可得）。
+      # 如果你的 Gradle 写死了其他版本，改这一行的版本号即可。
+      - name: Install NDK
+        shell: pwsh
+        run: |
+          $sdk = $env:ANDROID_HOME
+          & "$sdk\cmdline-tools\latest\bin\sdkmanager.bat" --install "ndk;27.2.12479018" | Out-Host
+          Get-ChildItem "$sdk\ndk" | Select-Object Name
+
+      - name: Write android/local.properties
+        shell: pwsh
+        run: |
+          $sdk = $env:ANDROID_HOME -replace '\\','/'
+          New-Item -ItemType Directory -Force -Path android | Out-Null
+          "sdk.dir=$sdk" | Set-Content -Encoding ASCII android/local.properties
+          Get-Content android/local.properties
+
+      - name: npm ci (ui)
+        shell: pwsh
+        working-directory: ui/launcher
+        run: npm ci
+
+      - name: Download & extract tModLoader release (build reference)
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.tml_version }}"
+          $zip = Join-Path $env:RUNNER_TEMP "tml.zip"
+          $url = "https://github.com/tModLoader/tModLoader/releases/download/v$ver/tModLoader.zip"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          $dst = Join-Path $env:RUNNER_TEMP "tml-$ver"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+
+          # prepare-game-references 需要根目录下存在 tMLMod.targets；自动向下找到那一层。
+          $root = $dst
+          if (-not (Test-Path (Join-Path $root 'tMLMod.targets'))) {
+            $candidate = Get-ChildItem -Path $dst -Recurse -File -Filter 'tMLMod.targets' |
+              Select-Object -First 1
+            if (-not $candidate) {
+              throw "tMLMod.targets not found in extracted tModLoader $ver"
+            }
+            $root = Split-Path $candidate.FullName -Parent
+          }
+          Write-Host "TML_ROOT=$root"
+          Get-ChildItem $root | Select-Object -First 30
+          "TML_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: prepare-game-references
+        shell: pwsh
+        run: .\scripts\build\prepare-game-references.ps1 -TmlRoot "$env:TML_ROOT"
+
+      - name: verify -Android -Assemble
+        shell: pwsh
+        run: .\scripts\checks\verify.ps1 -Android -Assemble
+
+      - name: Locate APK
+        shell: pwsh
+        run: |
+          $apk = "android/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk"
+          if (-not (Test-Path $apk)) {
+            Write-Host "Listing available APKs:"
+            Get-ChildItem android/app/build/outputs -Recurse -Filter *.apk |
+              Select-Object FullName
+            throw "APK not found at $apk"
+          }
+          "APK_PATH=$apk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: check-apk
+        shell: pwsh
+        continue-on-error: true
+        run: .\scripts\checks\check-apk.ps1 -ApkPath "$env:APK_PATH"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tml-pocket-launcher-${{ github.event.inputs.version }}-arm64-debug
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.event.inputs.version }}
+          name: v${{ github.event.inputs.version }}
+          files: ${{ env.APK_PATH }}
+          prerelease: ${{ github.event.inputs.prerelease }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
