@@ -54,19 +54,62 @@ jobs:
           distribution: "temurin"
           java-version: "21"
 
-      - name: Setup Android SDK
+      - name: Setup Android SDK (base only, no packages input)
         uses: android-actions/setup-android@v3
-        with:
-          packages: "platforms;android-37 build-tools;35.0.0 cmake;3.22.1"
 
-      # 若 Gradle 指定了 NDK，这里安装稳定版 NDK 27（Android 常用且 sdkmanager 可得）。
-      # 如果你的 Gradle 写死了其他版本，改这一行的版本号即可。
-      - name: Install NDK
+      - name: Resolve sdkmanager path
         shell: pwsh
         run: |
           $sdk = $env:ANDROID_HOME
-          & "$sdk\cmdline-tools\latest\bin\sdkmanager.bat" --install "ndk;27.2.12479018" | Out-Host
-          Get-ChildItem "$sdk\ndk" | Select-Object Name
+          $candidates = @(
+            "$sdk\cmdline-tools\latest\bin\sdkmanager.bat"
+          ) + (Get-ChildItem "$sdk\cmdline-tools" -Recurse -Filter sdkmanager.bat -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.FullName })
+          $sdkmanager = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $sdkmanager) { throw "sdkmanager.bat not found under $sdk" }
+          Write-Host "Using sdkmanager: $sdkmanager"
+          "SDKMANAGER=$sdkmanager" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Accept licenses
+        shell: pwsh
+        run: |
+          & "$env:SDKMANAGER" --licenses 2>&1 | Out-Host
+        # 用管道喂 y 在 Windows 上不可靠；setup-android 已经预接受大部分 license，
+        # 若仍有缺失，下面 install 时会失败并提示。
+
+      - name: Install stable SDK packages
+        shell: pwsh
+        run: |
+          & "$env:SDKMANAGER" --install "platform-tools" "build-tools;35.0.0" "cmake;3.22.1" 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "Failed installing stable SDK packages" }
+
+      - name: Install Android platform (37 preview or fallback 36)
+        shell: pwsh
+        run: |
+          Write-Host "Probing preview channel for android-37..."
+          & "$env:SDKMANAGER" --channel=3 --list 2>&1 | Select-String -Pattern "platforms;android-3" | Out-Host
+
+          & "$env:SDKMANAGER" --channel=3 --install "platforms;android-37" 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "platforms;android-37 unavailable, trying platforms;android-37.0"
+            & "$env:SDKMANAGER" --channel=3 --install "platforms;android-37.0" 2>&1 | Out-Host
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Android 37 unavailable; falling back to android-36"
+            & "$env:SDKMANAGER" --install "platforms;android-36" 2>&1 | Out-Host
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed installing an Android platform" }
+
+      - name: Install NDK
+        shell: pwsh
+        run: |
+          & "$env:SDKMANAGER" --install "ndk;27.2.12479018" 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "Failed installing NDK" }
+          Get-ChildItem "$env:ANDROID_HOME\ndk" | Select-Object Name | Out-Host
+
+      - name: Show installed SDK packages
+        shell: pwsh
+        run: & "$env:SDKMANAGER" --list_installed 2>&1 | Out-Host
 
       - name: Write android/local.properties
         shell: pwsh
@@ -74,7 +117,7 @@ jobs:
           $sdk = $env:ANDROID_HOME -replace '\\','/'
           New-Item -ItemType Directory -Force -Path android | Out-Null
           "sdk.dir=$sdk" | Set-Content -Encoding ASCII android/local.properties
-          Get-Content android/local.properties
+          Get-Content android/local.properties | Out-Host
 
       - name: npm ci (ui)
         shell: pwsh
@@ -93,18 +136,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
           Expand-Archive -Path $zip -DestinationPath $dst -Force
 
-          # prepare-game-references 需要根目录下存在 tMLMod.targets；自动向下找到那一层。
           $root = $dst
           if (-not (Test-Path (Join-Path $root 'tMLMod.targets'))) {
             $candidate = Get-ChildItem -Path $dst -Recurse -File -Filter 'tMLMod.targets' |
               Select-Object -First 1
-            if (-not $candidate) {
-              throw "tMLMod.targets not found in extracted tModLoader $ver"
-            }
+            if (-not $candidate) { throw "tMLMod.targets not found in extracted tModLoader $ver" }
             $root = Split-Path $candidate.FullName -Parent
           }
           Write-Host "TML_ROOT=$root"
-          Get-ChildItem $root | Select-Object -First 30
+          Get-ChildItem $root | Select-Object -First 30 | Out-Host
           "TML_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: prepare-game-references
@@ -122,7 +162,7 @@ jobs:
           if (-not (Test-Path $apk)) {
             Write-Host "Listing available APKs:"
             Get-ChildItem android/app/build/outputs -Recurse -Filter *.apk |
-              Select-Object FullName
+              Select-Object FullName | Out-Host
             throw "APK not found at $apk"
           }
           "APK_PATH=$apk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
