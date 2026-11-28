@@ -108,8 +108,11 @@ jobs:
           Get-ChildItem "$env:ANDROID_HOME\ndk" | Select-Object Name | Out-Host
 
       - name: Show installed SDK packages
-        shell: pwsh
-        run: & "$env:SDKMANAGER" --list_installed 2>&1 | Out-Host
+       shell: pwsh
+       run: |
+        $sdkmanager = $env:SDKMANAGER
+        Write-Host "sdkmanager = $sdkmanager"
+        & $sdkmanager --list_installed
 
       - name: Write android/local.properties
         shell: pwsh
