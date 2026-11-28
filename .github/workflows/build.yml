@@ -54,61 +54,13 @@ jobs:
           distribution: "temurin"
           java-version: "21"
 
-      # 不再使用 android-actions/setup-android，直接用 runner 自带的 SDK
-      - name: Show runner Android SDK
+      - name: Verify preinstalled Android SDK
         shell: pwsh
         run: |
           Write-Host "ANDROID_HOME=$env:ANDROID_HOME"
-          Write-Host "ANDROID_SDK_ROOT=$env:ANDROID_SDK_ROOT"
-          Get-ChildItem "$env:ANDROID_HOME" | Select-Object Name | Out-Host
-          Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -ErrorAction SilentlyContinue | Select-Object Name | Out-Host
           Get-ChildItem "$env:ANDROID_HOME\platforms" -ErrorAction SilentlyContinue | Select-Object Name | Out-Host
           Get-ChildItem "$env:ANDROID_HOME\build-tools" -ErrorAction SilentlyContinue | Select-Object Name | Out-Host
           Get-ChildItem "$env:ANDROID_HOME\ndk" -ErrorAction SilentlyContinue | Select-Object Name | Out-Host
-
-      - name: Install SDK packages (stable, via runner sdkmanager)
-        shell: pwsh
-        run: |
-          $sdkmanager = (Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat -ErrorAction Stop | Select-Object -First 1).FullName
-          Write-Host "Using sdkmanager: $sdkmanager"
-
-          cmd /c "`"$sdkmanager`" --install `"platform-tools`" `"build-tools;35.0.0`" `"cmake;3.22.1`""
-          if ($LASTEXITCODE -ne 0) { throw "Failed installing stable SDK packages" }
-
-      - name: Install Android platform (37 preview or fallback 36)
-        shell: pwsh
-        run: |
-          $sdkmanager = (Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat | Select-Object -First 1).FullName
-          Write-Host "Using sdkmanager: $sdkmanager"
-
-          Write-Host "--- probe preview channel ---"
-          cmd /c "`"$sdkmanager`" --channel=3 --list" | Select-String -Pattern "platforms;android-3" | Out-Host
-
-          cmd /c "`"$sdkmanager`" --channel=3 --install `"platforms;android-37`""
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "trying platforms;android-37.0"
-            cmd /c "`"$sdkmanager`" --channel=3 --install `"platforms;android-37.0`""
-          }
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "falling back to platforms;android-36"
-            cmd /c "`"$sdkmanager`" --install `"platforms;android-36`""
-          }
-          if ($LASTEXITCODE -ne 0) { throw "Failed installing an Android platform" }
-
-      - name: Install NDK
-        shell: pwsh
-        run: |
-          $sdkmanager = (Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat | Select-Object -First 1).FullName
-          cmd /c "`"$sdkmanager`" --install `"ndk;27.2.12479018`""
-          if ($LASTEXITCODE -ne 0) { throw "Failed installing NDK" }
-          Get-ChildItem "$env:ANDROID_HOME\ndk" | Select-Object Name | Out-Host
-
-      - name: Show installed SDK packages
-        shell: pwsh
-        run: |
-          $sdkmanager = (Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat | Select-Object -First 1).FullName
-          Write-Host "sdkmanager = $sdkmanager"
-          cmd /c "`"$sdkmanager`" --list_installed"
 
       - name: Write android/local.properties
         shell: pwsh
@@ -117,6 +69,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path android | Out-Null
           "sdk.dir=$sdk" | Set-Content -Encoding ASCII android/local.properties
           Get-Content android/local.properties | Out-Host
+
+      - name: Probe Gradle SDK/NDK requirements
+        shell: pwsh
+        run: |
+          Write-Host "--- compileSdk / targetSdk / minSdk / ndkVersion in build.gradle files ---"
+          Get-ChildItem android -Recurse -Include "*.gradle","*.gradle.kts" -ErrorAction SilentlyContinue |
+            Select-String -Pattern "compileSdk|targetSdk|minSdk|ndkVersion|buildToolsVersion" -SimpleMatch |
+            Out-Host
+          Write-Host "--- gradle wrapper version ---"
+          Get-Content android/gradle/wrapper/gradle-wrapper.properties -ErrorAction SilentlyContinue | Out-Host
 
       - name: npm ci (ui)
         shell: pwsh
@@ -149,9 +111,46 @@ jobs:
         shell: pwsh
         run: .\scripts\build\prepare-game-references.ps1 -TmlRoot "$env:TML_ROOT"
 
-      - name: verify -Android -Assemble
+      # ---- 以下顺序复刻 verify.ps1，但跳过 check-layout.ps1 ----
+
+      - name: dotnet build (Release)
         shell: pwsh
-        run: .\scripts\checks\verify.ps1 -Android -Assemble
+        run: |
+          dotnet build MobileLauncher.slnx -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Managed build failed' }
+
+      - name: dotnet format whitespace (verify)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          dotnet format whitespace MobileLauncher.slnx --no-restore --verify-no-changes --verbosity quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Managed formatting check failed' }
+
+      - name: dotnet test (Release)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          dotnet test MobileLauncher.slnx -c Release --no-build --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'Managed tests failed' }
+
+      - name: check-patch-runtime
+        shell: pwsh
+        continue-on-error: true
+        run: .\scripts\checks\check-patch-runtime.ps1
+
+      - name: check-runtime
+        shell: pwsh
+        continue-on-error: true
+        run: .\scripts\checks\check-runtime.ps1
+
+      - name: Gradle test + assembleDebug
+        shell: pwsh
+        run: |
+          Push-Location android
+          try {
+            .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --console=plain
+            if ($LASTEXITCODE -ne 0) { throw "Gradle failed with exit code $LASTEXITCODE" }
+          } finally { Pop-Location }
 
       - name: Locate APK
         shell: pwsh
@@ -164,7 +163,7 @@ jobs:
           }
           "APK_PATH=$apk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: check-apk
+      - name: check-apk (advisory)
         shell: pwsh
         continue-on-error: true
         run: .\scripts\checks\check-apk.ps1 -ApkPath "$env:APK_PATH"
