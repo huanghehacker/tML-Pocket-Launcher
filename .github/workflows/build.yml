@@ -32,7 +32,7 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
-      - name: Init submodules (belt & suspenders)
+      - name: Init submodules
         shell: pwsh
         run: |
           git submodule sync --recursive
@@ -54,65 +54,54 @@ jobs:
           distribution: "temurin"
           java-version: "21"
 
-      - name: Setup Android SDK (base only, no packages input)
+      - name: Setup Android SDK (base only)
         uses: android-actions/setup-android@v3
 
-      - name: Resolve sdkmanager path
+      - name: Install SDK packages (stable)
         shell: pwsh
         run: |
-          $sdk = $env:ANDROID_HOME
-          $candidates = @(
-            "$sdk\cmdline-tools\latest\bin\sdkmanager.bat"
-          ) + (Get-ChildItem "$sdk\cmdline-tools" -Recurse -Filter sdkmanager.bat -ErrorAction SilentlyContinue |
-                ForEach-Object { $_.FullName })
-          $sdkmanager = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $sdkmanager) { throw "sdkmanager.bat not found under $sdk" }
+          $sdkmanager = Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat -ErrorAction Stop | Select-Object -First 1
+          if (-not $sdkmanager) { throw "sdkmanager.bat not found" }
+          $sdkmanager = $sdkmanager.FullName
           Write-Host "Using sdkmanager: $sdkmanager"
-          "SDKMANAGER=$sdkmanager" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Accept licenses
-        shell: pwsh
-        run: |
-          & "$env:SDKMANAGER" --licenses 2>&1 | Out-Host
-        # 用管道喂 y 在 Windows 上不可靠；setup-android 已经预接受大部分 license，
-        # 若仍有缺失，下面 install 时会失败并提示。
-
-      - name: Install stable SDK packages
-        shell: pwsh
-        run: |
-          & "$env:SDKMANAGER" --install "platform-tools" "build-tools;35.0.0" "cmake;3.22.1" 2>&1 | Out-Host
+          cmd /c "`"$sdkmanager`" --install `"platform-tools`" `"build-tools;35.0.0`" `"cmake;3.22.1`""
           if ($LASTEXITCODE -ne 0) { throw "Failed installing stable SDK packages" }
 
       - name: Install Android platform (37 preview or fallback 36)
         shell: pwsh
         run: |
-          Write-Host "Probing preview channel for android-37..."
-          & "$env:SDKMANAGER" --channel=3 --list 2>&1 | Select-String -Pattern "platforms;android-3" | Out-Host
+          $sdkmanager = (Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat | Select-Object -First 1).FullName
+          Write-Host "Using sdkmanager: $sdkmanager"
 
-          & "$env:SDKMANAGER" --channel=3 --install "platforms;android-37" 2>&1 | Out-Host
+          Write-Host "--- probing preview channel for android-3x ---"
+          cmd /c "`"$sdkmanager`" --channel=3 --list" | Select-String -Pattern "platforms;android-3" | Out-Host
+
+          cmd /c "`"$sdkmanager`" --channel=3 --install `"platforms;android-37`""
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "platforms;android-37 unavailable, trying platforms;android-37.0"
-            & "$env:SDKMANAGER" --channel=3 --install "platforms;android-37.0" 2>&1 | Out-Host
+            Write-Host "trying platforms;android-37.0"
+            cmd /c "`"$sdkmanager`" --channel=3 --install `"platforms;android-37.0`""
           }
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "Android 37 unavailable; falling back to android-36"
-            & "$env:SDKMANAGER" --install "platforms;android-36" 2>&1 | Out-Host
+            Write-Host "falling back to platforms;android-36"
+            cmd /c "`"$sdkmanager`" --install `"platforms;android-36`""
           }
           if ($LASTEXITCODE -ne 0) { throw "Failed installing an Android platform" }
 
       - name: Install NDK
         shell: pwsh
         run: |
-          & "$env:SDKMANAGER" --install "ndk;27.2.12479018" 2>&1 | Out-Host
+          $sdkmanager = (Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat | Select-Object -First 1).FullName
+          cmd /c "`"$sdkmanager`" --install `"ndk;27.2.12479018`""
           if ($LASTEXITCODE -ne 0) { throw "Failed installing NDK" }
           Get-ChildItem "$env:ANDROID_HOME\ndk" | Select-Object Name | Out-Host
 
       - name: Show installed SDK packages
-       shell: pwsh
-       run: |
-        $sdkmanager = $env:SDKMANAGER
-        Write-Host "sdkmanager = $sdkmanager"
-        & $sdkmanager --list_installed
+        shell: pwsh
+        run: |
+          $sdkmanager = (Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat | Select-Object -First 1).FullName
+          Write-Host "sdkmanager = $sdkmanager"
+          cmd /c "`"$sdkmanager`" --list_installed"
 
       - name: Write android/local.properties
         shell: pwsh
@@ -141,8 +130,7 @@ jobs:
 
           $root = $dst
           if (-not (Test-Path (Join-Path $root 'tMLMod.targets'))) {
-            $candidate = Get-ChildItem -Path $dst -Recurse -File -Filter 'tMLMod.targets' |
-              Select-Object -First 1
+            $candidate = Get-ChildItem -Path $dst -Recurse -File -Filter 'tMLMod.targets' | Select-Object -First 1
             if (-not $candidate) { throw "tMLMod.targets not found in extracted tModLoader $ver" }
             $root = Split-Path $candidate.FullName -Parent
           }
@@ -164,8 +152,7 @@ jobs:
           $apk = "android/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk"
           if (-not (Test-Path $apk)) {
             Write-Host "Listing available APKs:"
-            Get-ChildItem android/app/build/outputs -Recurse -Filter *.apk |
-              Select-Object FullName | Out-Host
+            Get-ChildItem android/app/build/outputs -Recurse -Filter *.apk | Select-Object FullName | Out-Host
             throw "APK not found at $apk"
           }
           "APK_PATH=$apk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
