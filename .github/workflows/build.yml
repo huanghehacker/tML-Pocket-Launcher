@@ -54,15 +54,22 @@ jobs:
           distribution: "temurin"
           java-version: "21"
 
-      - name: Setup Android SDK (base only)
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages (stable)
+      # 不再使用 android-actions/setup-android，直接用 runner 自带的 SDK
+      - name: Show runner Android SDK
         shell: pwsh
         run: |
-          $sdkmanager = Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat -ErrorAction Stop | Select-Object -First 1
-          if (-not $sdkmanager) { throw "sdkmanager.bat not found" }
-          $sdkmanager = $sdkmanager.FullName
+          Write-Host "ANDROID_HOME=$env:ANDROID_HOME"
+          Write-Host "ANDROID_SDK_ROOT=$env:ANDROID_SDK_ROOT"
+          Get-ChildItem "$env:ANDROID_HOME" | Select-Object Name | Out-Host
+          Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -ErrorAction SilentlyContinue | Select-Object Name | Out-Host
+          Get-ChildItem "$env:ANDROID_HOME\platforms" -ErrorAction SilentlyContinue | Select-Object Name | Out-Host
+          Get-ChildItem "$env:ANDROID_HOME\build-tools" -ErrorAction SilentlyContinue | Select-Object Name | Out-Host
+          Get-ChildItem "$env:ANDROID_HOME\ndk" -ErrorAction SilentlyContinue | Select-Object Name | Out-Host
+
+      - name: Install SDK packages (stable, via runner sdkmanager)
+        shell: pwsh
+        run: |
+          $sdkmanager = (Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat -ErrorAction Stop | Select-Object -First 1).FullName
           Write-Host "Using sdkmanager: $sdkmanager"
 
           cmd /c "`"$sdkmanager`" --install `"platform-tools`" `"build-tools;35.0.0`" `"cmake;3.22.1`""
@@ -74,7 +81,7 @@ jobs:
           $sdkmanager = (Get-ChildItem "$env:ANDROID_HOME\cmdline-tools" -Recurse -Filter sdkmanager.bat | Select-Object -First 1).FullName
           Write-Host "Using sdkmanager: $sdkmanager"
 
-          Write-Host "--- probing preview channel for android-3x ---"
+          Write-Host "--- probe preview channel ---"
           cmd /c "`"$sdkmanager`" --channel=3 --list" | Select-String -Pattern "platforms;android-3" | Out-Host
 
           cmd /c "`"$sdkmanager`" --channel=3 --install `"platforms;android-37`""
